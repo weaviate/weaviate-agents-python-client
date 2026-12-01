@@ -1,50 +1,72 @@
 ---
 name: Release
 
+# Runs from main, never from the tagged commit, so whoever pushes the tag
+# can't change these checks. PyPI's Trusted Publisher names this file.
 on:
-  push:
-    tags:
-    - '*'
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
+
+permissions: {}
 
 jobs:
-  build-and-publish:
-    name: Build and Publish Package
+  publish:
+    name: Publish Package
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.path == '.github/workflows/main.yaml' &&
+      startsWith(github.event.workflow_run.head_branch, 'v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/weaviate-agents/
+    permissions:
+      contents: read
+      actions: read  # download the files from the Tests run
+      id-token: write  # Trusted Publishing
+    env:
+      # The pusher picks the tag name: pass it via env, never into the script.
+      TAG: ${{ github.event.workflow_run.head_branch }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
+    - uses: actions/checkout@v4
       with:
+        ref: main
         fetch-depth: 0
+        persist-credentials: false
 
-    - name: Set up Python 3.11
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
-
-    - name: Install uv
-      run: pip install uv==0.5.8
-
-    - name: Sync dependencies with uv
-      run: uv sync --all-extras
-
-    - name: Verify version matches
+    - name: The tag points at the tested commit; a final release's commit is on main
       run: |
-        PYPROJECT_VERSION=$(uv run python -c "import tomli; print(tomli.load(open('pyproject.toml', 'rb'))['project']['version'])")
-        GIT_TAG=${GITHUB_REF#refs/tags/}
-        GIT_TAG=${GIT_TAG#v}
-
-        if [ "$PYPROJECT_VERSION" != "$GIT_TAG" ]; then
-          echo "Version mismatch!"
-          echo "pyproject.toml version: $PYPROJECT_VERSION"
-          echo "Git tag version: $GIT_TAG"
-          exit 1
+        git fetch --no-tags origin "+refs/tags/${TAG}:refs/tags/${TAG}"
+        sha=$(git rev-parse "refs/tags/${TAG}^{commit}")
+        test "$sha" = "$HEAD_SHA"
+        if [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          git merge-base --is-ancestor "$sha" origin/main
         fi
-        echo "Versions match: $PYPROJECT_VERSION"
 
-    - name: Build package with uv
-      run: uv build
+    - uses: actions/download-artifact@v8
+      with:
+        name: weaviate-agents-dist
+        path: dist
+        run-id: ${{ github.event.workflow_run.id }}
+        github-token: ${{ github.token }}
 
-    - name: Publish package to PyPI
-      env:
-        PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
-      run: uv publish --token $PYPI_API_TOKEN
+    - name: Only a tag on main publishes a final version
+      # Off main, the tagged commit's own main.yaml built these files, so check the
+      # versions they carry, not only the tag name.
+      run: |
+        final='^v[0-9]+\.[0-9]+\.[0-9]+$'
+        pre='^[0-9]+(\.[0-9]+)*((a|b|rc)[0-9]+|\.dev[0-9]+)$'
+        for f in dist/*; do
+          v=$(basename "$f"); v=${v#*-}; v=${v%%-*}; v=${v%.tar.gz}
+          if [[ $TAG =~ $final ]]; then
+            [[ $v == "${TAG#v}" ]] || { echo "::error::$f is $v, tag is $TAG"; exit 1; }
+          else
+            [[ $v =~ $pre ]] || { echo "::error::$f is $v, not a pre-release"; exit 1; }
+          fi
+        done
+
+    - uses: pypa/gh-action-pypi-publish@release/v1
